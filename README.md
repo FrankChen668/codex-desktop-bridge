@@ -169,6 +169,24 @@ Add `.local/` to your project `.gitignore`.
 - Review receipts yourself. A confident receipt is not proof — check
   `git status` and the actual diff before accepting a round.
 
+## 中文速览
+
+一句话：让「负责拆任务和验收的 Agent」通过 `codex queue` 把活派给正在运行的
+**Codex Desktop**，再用 `fs.watch` 等回执——不轮询、不起守护进程、不烧 token。
+
+1. 把本目录放到 `~/.gemini/config/skills/codex-desktop-bridge`（Claude Code 用
+   `~/.claude/skills/`）。
+2. `bridge.mjs bind --thread <threadId>` 绑定一个 Codex 会话（threadId 问 Codex
+   要，它会报当前会话 UUID）。
+3. 把任务写成 `.local/codex-bridge/prompts/<msgId>.md`，只写一个可验证的交付物，
+   带上必须执行的校验命令和硬边界。
+4. `bridge.mjs send-and-wait --id <msgId> --message-file ...` 派发并阻塞等回执。
+5. 收到回执后自己独立核对（`git status`、看 diff、跑校验），再决定验收还是补一轮
+   `<msgId>-2`。
+
+编排端重启不用重发任务，`bridge.mjs wait --id <msgId>` 重新挂上监听即可。
+需要中文回执契约时设 `BRIDGE_LANG=zh`。
+
 ## License
 
 MIT
