@@ -8,12 +8,15 @@
  * Inbound:  OS-level `fs.watch` on the replies directory, so the orchestrator
  * blocks on a filesystem event instead of burning tokens polling.
  *
+ * The bridge is strictly a transport layer: it delivers prompts and receipts
+ * faithfully and never fakes verification on the caller's behalf.
+ *
  * Commands:
- *   bind          --thread <id> [--cwd <dir>]
+ *   bind          --thread <id> [--alias <name>] [--cwd <dir>]
  *   status        [--cwd <dir>]
- *   send-and-wait [--thread <id>] --id <msgId> --message-file <path> [--cwd <dir>]
+ *   send-and-wait [--thread <id> | --alias <name>] --id <msgId> --message-file <path> [--cwd <dir>]
  *   wait          --id <msgId> [--cwd <dir>]
- *   reply         --id <msgId> [--file <path> | --text <text>] [--cwd <dir>]
+ *   reply         --id <msgId> [--file <path> | --text <text>] [--status <ok|blocked|partial>] [--cwd <dir>]
  *
  * Env:
  *   CODEX_BIN     Absolute path to the codex executable (optional).
@@ -26,6 +29,9 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 const SCRIPT_PATH = fileURLToPath(import.meta.url);
+
+/** Long `--message` CLI args risk truncation on Windows; warn past this size. */
+const MAX_INLINE_MESSAGE = 6000;
 
 function resolveCodexBin() {
   if (process.env.CODEX_BIN && fs.existsSync(process.env.CODEX_BIN)) {
@@ -70,14 +76,22 @@ function statePaths(cwd) {
   const root = path.join(cwd, ".local", "codex-bridge");
   const repliesDir = path.join(root, "replies");
   const promptsDir = path.join(root, "prompts");
+  const specsDir = path.join(root, "specs");
+  const tasksDir = path.join(root, "tasks");
   const sessionFile = path.join(root, "session.json");
   fs.mkdirSync(repliesDir, { recursive: true });
   fs.mkdirSync(promptsDir, { recursive: true });
-  return { root, repliesDir, promptsDir, sessionFile };
+  fs.mkdirSync(specsDir, { recursive: true });
+  fs.mkdirSync(tasksDir, { recursive: true });
+  return { root, repliesDir, promptsDir, specsDir, tasksDir, sessionFile };
+}
+
+function safeId(msgId) {
+  return msgId.replace(/[^a-zA-Z0-9._-]/g, "_");
 }
 
 function replyFiles(repliesDir, msgId) {
-  const safe = msgId.replace(/[^a-zA-Z0-9._-]/g, "_");
+  const safe = safeId(msgId);
   return {
     body: path.join(repliesDir, `${safe}.md`),
     done: path.join(repliesDir, `${safe}.done`),
@@ -85,54 +99,129 @@ function replyFiles(repliesDir, msgId) {
   };
 }
 
-function readSession(sessionFile) {
-  if (!fs.existsSync(sessionFile)) return null;
+function taskFile(tasksDir, msgId) {
+  return path.join(tasksDir, `${safeId(msgId)}.json`);
+}
+
+function writeFileAtomic(targetPath, content) {
+  const tmpPath = `${targetPath}.${process.pid}.${Date.now()}.tmp`;
+  fs.writeFileSync(tmpPath, content, "utf8");
+  fs.renameSync(tmpPath, targetPath);
+}
+
+function readJsonSafe(filePath) {
+  if (!fs.existsSync(filePath)) return null;
   try {
-    return JSON.parse(fs.readFileSync(sessionFile, "utf8"));
+    const raw = fs.readFileSync(filePath, "utf8").replace(/^\uFEFF/, "");
+    return JSON.parse(raw);
   } catch {
     return null;
   }
 }
 
-function writeSession(sessionFile, threadId, cwd) {
+function readSession(sessionFile) {
+  const raw = readJsonSafe(sessionFile);
+  if (!raw || typeof raw !== "object") return null;
+  const aliases = raw.aliases && typeof raw.aliases === "object" ? raw.aliases : {};
+  return {
+    threadId: typeof raw.threadId === "string" ? raw.threadId : null,
+    aliases,
+    cwd: raw.cwd,
+    updatedAt: raw.updatedAt
+  };
+}
+
+function writeSession(sessionFile, threadId, cwd, alias = null) {
+  const existing = readSession(sessionFile);
+  const aliases = { ...(existing?.aliases || {}) };
+  let defaultThread = existing?.threadId || null;
+
+  if (alias) {
+    aliases[alias] = threadId;
+    if (!defaultThread) {
+      defaultThread = threadId;
+    }
+  } else {
+    defaultThread = threadId;
+  }
+
   const data = {
-    threadId,
+    threadId: defaultThread,
+    aliases,
     cwd,
     updatedAt: new Date().toISOString()
   };
-  fs.writeFileSync(sessionFile, JSON.stringify(data, null, 2) + "\n", "utf8");
+  writeFileAtomic(sessionFile, JSON.stringify(data, null, 2) + "\n");
   return data;
 }
 
 function resolveThread(args, sessionFile) {
   if (args.thread && typeof args.thread === "string") {
-    return args.thread.trim();
+    return { threadId: args.thread.trim(), source: "flag" };
   }
   const session = readSession(sessionFile);
-  if (session?.threadId) {
-    return session.threadId;
+  if (args.alias && typeof args.alias === "string") {
+    const alias = args.alias.trim();
+    const mapped = session?.aliases?.[alias];
+    if (mapped) {
+      return { threadId: mapped, source: `alias:${alias}` };
+    }
+    return { threadId: null, error: `Unknown thread alias "${alias}". Run \`bridge.mjs bind --thread <id> --alias ${alias}\` first.` };
   }
-  return null;
+  if (session?.threadId) {
+    return { threadId: session.threadId, source: "default" };
+  }
+  return { threadId: null, error: "No Codex thread bound. Pass --thread <id> or run `bridge.mjs bind --thread <id>` first." };
+}
+
+function formatDuration(ms) {
+  const sec = Math.max(0, Math.floor(ms / 1000));
+  const m = Math.floor(sec / 60);
+  const s = sec % 60;
+  return m > 0 ? `${m}m${s}s` : `${s}s`;
 }
 
 function cmdBind(args, cwd) {
   const { sessionFile } = statePaths(cwd);
   if (!args.thread || typeof args.thread !== "string") {
-    console.error("Usage: bridge.mjs bind --thread <threadId> [--cwd <dir>]");
+    console.error("Usage: bridge.mjs bind --thread <threadId> [--alias <name>] [--cwd <dir>]");
     process.exit(1);
   }
-  const saved = writeSession(sessionFile, args.thread.trim(), cwd);
-  console.log(`Bound Codex Desktop thread ${saved.threadId} for ${cwd}`);
+  const alias = typeof args.alias === "string" ? args.alias.trim() : null;
+  const saved = writeSession(sessionFile, args.thread.trim(), cwd, alias);
+  if (alias) {
+    console.log(`Bound alias "${alias}" -> ${args.thread.trim()} (default: ${saved.threadId}) for ${cwd}`);
+  } else {
+    console.log(`Bound default Codex Desktop thread ${saved.threadId} for ${cwd}`);
+  }
 }
 
 function cmdStatus(cwd) {
-  const { sessionFile, repliesDir } = statePaths(cwd);
+  const { sessionFile, repliesDir, tasksDir } = statePaths(cwd);
   const session = readSession(sessionFile);
   console.log(`Workspace: ${cwd}`);
-  console.log(`Bound thread: ${session?.threadId ?? "(none)"}`);
-  if (session?.updatedAt) {
-    console.log(`Bound at: ${session.updatedAt}`);
+  console.log(`Default thread: ${session?.threadId ?? "(none)"}`);
+  const aliasEntries = Object.entries(session?.aliases || {});
+  if (aliasEntries.length > 0) {
+    console.log(`Aliases: ${aliasEntries.map(([k, v]) => `${k}=${v}`).join(", ")}`);
   }
+  if (session?.updatedAt) {
+    console.log(`Updated at: ${session.updatedAt}`);
+  }
+
+  const taskFiles = fs.readdirSync(tasksDir).filter((f) => f.endsWith(".json"));
+  const pending = [];
+  for (const tf of taskFiles) {
+    const t = readJsonSafe(path.join(tasksDir, tf));
+    if (!t || !t.msgId) continue;
+    const files = replyFiles(repliesDir, t.msgId);
+    if (!fs.existsSync(files.done)) {
+      const elapsed = t.sentAt ? formatDuration(Date.now() - Date.parse(t.sentAt)) : "?";
+      pending.push(`${t.msgId} (thread=${t.threadId || "?"}, elapsed=${elapsed})`);
+    }
+  }
+  console.log(`Pending tasks (${pending.length}): ${pending.join("; ") || "(none)"}`);
+
   const doneFiles = fs.readdirSync(repliesDir).filter((f) => f.endsWith(".done")).sort().reverse();
   console.log(`Completed receipts (${doneFiles.length}): ${doneFiles.slice(0, 10).map((f) => f.replace(/\.done$/, "")).join(", ") || "(none)"}`);
 }
@@ -155,11 +244,23 @@ function cmdReply(args, cwd) {
     console.error("Refusing to record an empty reply.");
     process.exit(1);
   }
-  const { repliesDir } = statePaths(cwd);
+  const { repliesDir, tasksDir } = statePaths(cwd);
   const files = replyFiles(repliesDir, msgId);
-  fs.writeFileSync(files.body, content, "utf8");
-  fs.writeFileSync(files.done, new Date().toISOString() + "\n", "utf8");
-  console.log(`Reply recorded for ${msgId}`);
+  const now = new Date().toISOString();
+  const status = typeof args.status === "string" && args.status.trim() ? args.status.trim() : "ok";
+
+  // Write body atomically before creating .done so fs.watch never reads a partial file.
+  writeFileAtomic(files.body, content);
+  writeFileAtomic(files.done, `${now} status=${status}\n`);
+
+  const tf = taskFile(tasksDir, msgId);
+  const existingTask = readJsonSafe(tf) || { msgId };
+  writeFileAtomic(
+    tf,
+    JSON.stringify({ ...existingTask, status, completedAt: now }, null, 2) + "\n"
+  );
+
+  console.log(`Reply recorded for ${msgId} (status=${status})`);
 }
 
 function watchForReply(repliesDir, msgId) {
@@ -205,50 +306,59 @@ function receiptContract(scriptPath, msgId, draftRel) {
     return [
       "---",
       "【跨端回执契约（勿漏）】",
-      `本轮全部完成后，请将结构化结果写入 \`${draftRel}\`（UTF-8），至少包含：1）改动文件清单；2）实际执行的校验命令与结果；3）修复的问题或发现的阻塞；4）仍待确认的边界。`,
-      "随后执行一次下方命令通知编排端进入审查验收（不要轮询，执行一次即可）：",
+      `本轮完成后，请将本轮结果摘要写入 \`${draftRel}\`（UTF-8，内容结构遵循主指令要求），随后执行一次下方命令通知编排端（不要轮询，执行一次即可）：`,
       `\`node "${scriptPath}" reply --id ${msgId} --file "${draftRel}"\``
     ].join("\n");
   }
   return [
     "---",
     "## Receipt contract (do not skip)",
-    `When this round is fully finished, write the structured result to \`${draftRel}\` (UTF-8). It must contain at least: 1) list of changed files; 2) the verification commands you actually ran and their results; 3) problems fixed or blockers found; 4) boundaries still unconfirmed.`,
-    "Then run the command below exactly once so the orchestrator can start its review (do not poll):",
+    `When this round is complete, write the round summary to \`${draftRel}\` (UTF-8; structure the content as the main instruction above requires), then run the command below exactly once to notify the orchestrator (do not poll):`,
     `\`node "${scriptPath}" reply --id ${msgId} --file "${draftRel}"\``
   ].join("\n");
 }
 
 function cmdSendAndWait(args, cwd) {
-  const { repliesDir, sessionFile } = statePaths(cwd);
-  const thread = resolveThread(args, sessionFile);
+  const { repliesDir, tasksDir, sessionFile } = statePaths(cwd);
+  const resolved = resolveThread(args, sessionFile);
+  const thread = resolved.threadId;
   const msgId = args.id || `msg-${Date.now()}`;
   const msgFile = args["message-file"];
 
   if (!thread) {
-    console.error("No Codex thread bound. Pass --thread <id> or run `bridge.mjs bind --thread <id>` first.");
+    console.error(resolved.error || "No Codex thread bound.");
     process.exit(1);
   }
   if (!msgFile) {
-    console.error("Usage: bridge.mjs send-and-wait [--thread <id>] --id <msgId> --message-file <path> [--cwd <dir>]");
+    console.error("Usage: bridge.mjs send-and-wait [--thread <id> | --alias <name>] --id <msgId> --message-file <path> [--cwd <dir>]");
     process.exit(1);
   }
 
-  // Persist bound thread automatically when explicitly supplied
-  if (args.thread) {
+  // Only initialize default binding if none exists yet; never silently overwrite an existing default thread.
+  const existingSession = readSession(sessionFile);
+  if (args.thread && !existingSession?.threadId) {
     writeSession(sessionFile, thread, cwd);
   }
 
   const files = replyFiles(repliesDir, msgId);
+  if (fs.existsSync(files.done)) {
+    console.error(`[bridge] Note: overwriting previous receipt for ${msgId}.`);
+  }
   for (const f of [files.body, files.done]) {
     if (fs.existsSync(f)) fs.unlinkSync(f);
   }
 
-  const userPrompt = fs.readFileSync(msgFile, "utf8").trim();
+  const userPrompt = fs.readFileSync(path.resolve(cwd, msgFile), "utf8").trim();
   const scriptForCmd = SCRIPT_PATH.replace(/\\/g, "/");
-  const draftRel = `.local/codex-bridge/replies/${msgId.replace(/[^a-zA-Z0-9._-]/g, "_")}-draft.md`;
+  const draftRel = `.local/codex-bridge/replies/${safeId(msgId)}-draft.md`;
 
   const fullMessage = [userPrompt, "", receiptContract(scriptForCmd, msgId, draftRel)].join("\n");
+
+  if (fullMessage.length > MAX_INLINE_MESSAGE) {
+    console.error(
+      `[bridge] Warning: queued message is ${fullMessage.length} chars (>${MAX_INLINE_MESSAGE}). On Windows, long CLI args risk truncation; consider moving details into .local/codex-bridge/specs/<topic>.md and sending a short pointer prompt.`
+    );
+  }
 
   const { watcher, complete } = watchForReply(repliesDir, msgId);
 
@@ -267,7 +377,24 @@ function cmdSendAndWait(args, cwd) {
     process.exit(res.status || 1);
   }
 
-  console.error(`[bridge] Queued ${msgId} to thread ${thread}; waiting for reply event (zero polling)...`);
+  const sentAt = new Date().toISOString();
+  writeFileAtomic(
+    taskFile(tasksDir, msgId),
+    JSON.stringify(
+      {
+        msgId,
+        threadId: thread,
+        threadSource: resolved.source,
+        promptFile: path.relative(cwd, path.resolve(cwd, msgFile)).replace(/\\/g, "/"),
+        sentAt,
+        status: "pending"
+      },
+      null,
+      2
+    ) + "\n"
+  );
+
+  console.error(`[bridge] Queued ${msgId} to thread ${thread} (${resolved.source}); waiting for reply event (zero polling)...`);
   complete();
 }
 

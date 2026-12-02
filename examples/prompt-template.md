@@ -4,6 +4,19 @@ Copy this into `<workspace>/.local/codex-bridge/prompts/<msgId>.md` and fill it 
 Delete any section that genuinely does not apply — but never delete
 **Constraints** or **Verification**.
 
+## Pick the shape first
+
+| Task type | Shape | Rule |
+| --- | --- | --- |
+| Exploration / critique | **What-only** | State the goal, the questions to answer, and budget/safety redlines. Grant explicit freedom to explore and to disagree with your draft. Do **not** micromanage the *how*. |
+| Implementation / fix | **Bounded spec** | Name exact target files, verification commands, hard constraints, and the user-confirmed deliverable form. |
+
+**Long rounds.** If the full specification would push the dispatch past ~6,000
+characters (`codex queue --message` is a CLI argument, and long args risk
+truncation on Windows), move the detail into
+`.local/codex-bridge/specs/<topic>.md` and keep the prompt as a 5–10 line
+pointer: goal, spec path to read, hard redlines, receipt path.
+
 ---
 
 ## Goal

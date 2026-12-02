@@ -2,7 +2,7 @@
 name: codex-desktop-bridge
 description: >-
   Orchestrate Codex Desktop from Antigravity (or any shell-capable agent) via
-  `codex queue` and a zero-polling, event-driven message bridge (`fs.watch`),
+  `codex queue` and a zero-polling event-driven message bridge (`fs.watch`),
   where the orchestrator handles scoping, constraints, review, and acceptance
   while Codex Desktop handles deep coding, builds, and browser E2E runs. Use when
   the user asks to drive Codex Desktop, queue tasks to a Codex threadId, or run
@@ -11,8 +11,12 @@ description: >-
 
 # Codex Desktop Bridge
 
-Drive an active **Codex Desktop** conversation from another agent using native
-`codex queue` plus a zero-polling `fs.watch` receipt script.
+Drive an active **Codex Desktop** conversation from Antigravity (or any agent
+that can run shell commands) using native `codex queue` plus a zero-polling
+`fs.watch` receipt script.
+
+The bridge is strictly a **transport layer**: it delivers prompts and receipts
+faithfully and never fakes verification on the caller's behalf.
 
 ## Resolve the script path once
 
@@ -32,91 +36,83 @@ node "C:/Users/<you>/.gemini/config/skills/codex-desktop-bridge/scripts/bridge.m
 node ~/.gemini/config/skills/codex-desktop-bridge/scripts/bridge.mjs status
 ```
 
-If the skill lives elsewhere, point at it directly. Never invent a path — resolve
-it first with `ls` / `dir` and reuse the same string in every later command.
+Never invent a path — resolve it first with `ls` / `dir` and reuse the same
+string in every later command.
 
-## When to use this skill vs. one-shot `codex exec`
+## When to use this skill vs. a one-shot `codex exec` runner
 
-- **Use `codex-desktop-bridge`** for:
-  - Multi-round feature work, prototype iteration, or bug-fix loops where live
-    progress visibility inside Codex Desktop matters.
-  - Tasks needing real desktop permissions (e.g. Windows Playwright / Edge E2E
-    that fails with `WinError 5` under headless `codex exec -s workspace-write`).
-  - Continuing an existing Codex Desktop thread that already holds warm project
-    context.
-- **Use a one-shot `codex exec` / review runner** for:
-  - Quick read-only reviews, adversarial reviews, or short diagnoses when Codex
-    Desktop is closed.
-  - Never background a detached child process on Windows — it can be killed when
-    the shell exits.
+- **Use `codex-desktop-bridge` (this skill)** for:
+  - Multi-round feature implementation, prototype iteration, or bug-fix loops where live progress visibility in Codex Desktop matters.
+  - Tasks that need local desktop permissions (e.g., Windows Playwright / Edge browser E2E tests that fail with `WinError 5` inside headless `codex exec -s workspace-write`).
+  - Continuing an existing Codex Desktop thread that already holds warm project context.
+- **Use a one-shot runner** for:
+  - Quick, one-shot read-only code reviews (review / adversarial-review) or short read-only diagnoses when Codex Desktop is closed.
+  - Never background a detached child process on Windows (it can be terminated when the shell exits).
 
 ## Division of labor
 
-- **Orchestrator (coordinator & reviewer)**
-  1. Read the workspace's own rules and project skills (`AGENTS.md`, domain
-     specs, coding standards) **before** dispatching, and pass the relevant
-     rules, reference files, and required verification commands in the prompt.
-  2. Slice work into **5–12 minute verifiable rounds** — one clear deliverable
-     plus explicit acceptance criteria per round.
-  3. Write each task prompt to `<workspace>/.local/codex-bridge/prompts/<msgId>.md`
-     (UTF-8, git-ignored) with hard scope boundaries.
-  4. Dispatch with `send-and-wait` and wait reactively (zero polling).
-  5. **Independently verify** the receipt against the project's own standards:
-     check repo cleanliness (`git status`), inspect key diffs, run the required
-     checks — before reporting to the user or queueing a fix round.
-- **Codex Desktop (implementer)**
-  - Edits code, builds, runs unit/integration tests and real browser E2E inside
-    the desktop session, then sends a structured receipt back via `reply`.
+- **Orchestrator (coordinator & reviewer)**:
+  1. Follow the active workspace's own rules and project-level skills (e.g., `AGENTS.md`, domain specs, frontend/backend standards) **before** dispatching, and pass the relevant project rules, reference files, and required verification commands explicitly in the task prompt.
+  2. Slice large work into **5–12 minute verifiable rounds** (one clear deliverable + explicit verification criteria per round).
+  3. Write the task prompt to `<workspace>/.local/codex-bridge/prompts/<msgId>.md` (UTF-8, git-ignored) with hard scope boundaries.
+  4. Dispatch via `bridge.mjs send-and-wait` and wait reactively (zero polling).
+  5. **Independently verify** Codex's receipt against the workspace's own standards and acceptance criteria: check repo cleanliness (`git status`), inspect key diffs or run the project's required checks before reporting to the user or queueing a fix round.
+- **Codex Desktop (implementer)**:
+  - Executes code edits, builds, unit/integration tests, and real browser E2E verification inside the desktop session, then sends a receipt back via `bridge.mjs reply`.
 
 ## Procedure
 
-### 1. Check or bind the Codex threadId
+### 1. Check or bind the Codex Desktop `threadId`
+
+Check bound threads, pending tasks, and recent receipts:
 
 ```bash
 node "<skill-dir>/scripts/bridge.mjs" status
 ```
 
-If nothing is bound (or the user wants a fresh thread):
+If no thread is bound (or the user opens a fresh thread):
 
-1. Ask the user to open or create a thread in Codex Desktop for the target
-   project, ask Codex "report your current session threadId", and paste the UUID.
-2. Bind it once per workspace:
+- Ask the user to open or create a thread in Codex Desktop under the target project, ask Codex "report your current session threadId", and paste the UUID.
+- Bind it as the default thread or under a lightweight alias (e.g., `impl`, `explore`):
 
 ```bash
 node "<skill-dir>/scripts/bridge.mjs" bind --thread <THREAD_ID>
+node "<skill-dir>/scripts/bridge.mjs" bind --thread <THREAD_ID> --alias explore
 ```
 
-The binding is stored in `<workspace>/.local/codex-bridge/session.json`
-(under `.local/`, never committed).
+- **When to reuse vs. open a fresh thread**:
+  - **Reuse** when iterating on the same module/feature where warm file context helps.
+  - **Open a fresh thread** when switching work mode (e.g., heavy coding → open-ended exploration or independent critique), when a thread's context is bloated, or when an unbiased second opinion is needed.
+- Passing a one-off `--thread <id>` to `send-and-wait` will **not** overwrite an existing default binding in `.local/codex-bridge/session.json`.
 
-### 2. Write a bounded prompt file
+### 2. Choose the right handoff form and prompt style
 
-Write `<workspace>/.local/codex-bridge/prompts/<msgId>.md` in UTF-8. Always
-include:
+Keep prompts concise (especially on Windows, where `codex queue --message` is
+passed as a CLI argument):
 
-- **Goal and exact target files / modules**
-- **Concrete verification commands** (tests, builds, Playwright scripts)
-- **Hard constraints** (allowed directories, forbidden production repos, no
-  `git commit` / `git push` unless explicitly authorized)
-- **User-confirmed deliverable form** (HTML vs Vue, design vs development mode,
-  where and how the result is launched). Confirm it with the user *before* the
-  first dispatch; never let Codex infer it. For UI work, also paste the
-  user-confirmed change checklist verbatim (per page: new vs. modified, what
-  changes, real vs. mock data) as the acceptance baseline. In review, check the
-  deliverable form first and reject mismatches before any detail review.
+- **Short / single-round task**: write directly to `<workspace>/.local/codex-bridge/prompts/<msgId>.md` (UTF-8).
+- **Complex / multi-round task** (architecture review, multi-module build, long acceptance checklist): put the full specification in `<workspace>/.local/codex-bridge/specs/<topic>.md` and keep `prompts/<msgId>.md` as a short **5–10 line pointer prompt** (goal, spec path to read, hard redlines, expected report/receipt path). Avoid sending more than 6,000 characters inline via `--message`.
+
+Match the prompt style to the task type:
+
+- **Exploration / Critique (What-only)**: state the goal, key questions to answer, budget/safety redlines, and grant explicit freedom to explore and disagree with the coordinator's draft. Do **not** micromanage the *how*.
+- **Implementation / Fix (Bounded Spec)**: state exact target files/modules, concrete verification commands, hard constraints (allowed directories, no `git commit` / `git push` unless authorized), and the **user-confirmed deliverable form** (e.g., HTML vs. Vue, design vs. dev mode, launch method). Confirm deliverable form with the user *before* the first dispatch; for UI work, paste the user-confirmed change checklist verbatim as the acceptance baseline.
 
 ### 3. Queue and wait (zero polling)
 
+If your agent runtime distinguishes a short synchronous window from a long
+background notification, give `send-and-wait` a few seconds of synchronous wait
+and a long notification timeout (in Antigravity: `WaitMsBeforeAsync: 8000`,
+`NotificationTimeoutSeconds: 900`):
+
 ```bash
-node "<skill-dir>/scripts/bridge.mjs" send-and-wait --id <msgId> \
-  --message-file ".local/codex-bridge/prompts/<msgId>.md"
+node "<skill-dir>/scripts/bridge.mjs" send-and-wait --id <msgId> --message-file ".local/codex-bridge/prompts/<msgId>.md"
+# Or target a named alias / one-off thread without changing the default:
+node "<skill-dir>/scripts/bridge.mjs" send-and-wait --alias explore --id <msgId> --message-file ".local/codex-bridge/prompts/<msgId>.md"
 ```
 
-- Do **not** poll in a loop and do **not** use shell `sleep`. End your turn after
-  confirming the task is queued; the orchestrator wakes up automatically when
-  Codex runs `bridge.mjs reply`.
-- **Recovery after an orchestrator restart**: Codex Desktop keeps running
-  independently. Do **not** re-send `codex queue`; just re-attach the listener:
+- Do **not** poll in a loop and do **not** use shell `sleep`. End your turn after confirming the task is queued; the orchestrator wakes up automatically when Codex runs `bridge.mjs reply`.
+- **Recovery after an orchestrator restart or timeout**: Codex Desktop keeps running independently. Run `bridge.mjs status` to inspect pending tasks and elapsed time; do **not** re-send `codex queue` while a task is still running — simply re-attach the zero-polling listener:
 
 ```bash
 node "<skill-dir>/scripts/bridge.mjs" wait --id <msgId>
@@ -124,10 +120,10 @@ node "<skill-dir>/scripts/bridge.mjs" wait --id <msgId>
 
 ### 4. Review and close the loop
 
-When the wait finishes with Codex's structured receipt:
+`bridge.mjs` is strictly a reliable transport layer (it never blocks receipts or
+fakes git-boundary checks). The orchestrator owns independent acceptance:
 
-1. Verify boundary compliance (e.g. `git status` on protected repos).
-2. Spot-check modified files, evidence docs, or diffs — mandatory for production
-   code changes.
-3. If issues remain, queue the next targeted round (`<msgId>-2`) with exact
-   failure details; otherwise summarize verified results for the user.
+1. Check deliverable form first and reject mismatches before detail review.
+2. Verify boundary compliance directly (`git status` / `git diff` on protected repos).
+3. Spot-check modified files, evidence docs, or rendered artifacts (mandatory for production code changes).
+4. If issues remain, queue the next targeted round (`<msgId>-2`) with exact failure details; otherwise summarize verified results cleanly for the user.
