@@ -1,0 +1,15 @@
+# Bridge runtime state (per workspace)
+.local/
+
+# Node
+node_modules/
+npm-debug.log*
+
+# OS
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Editors
+.vscode/
+.idea/
